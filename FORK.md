@@ -15,6 +15,7 @@
 | 出包流水线与产物门禁 | `.github/workflows/build-ci-release.yml` |
 | 上游锚点每日巡检 | `.github/workflows/check-anchors.yml` |
 | Compose 编译报告 | `.github/workflows/compose-report.yml` |
+| 单测（Go 核心 + app JVM） | `.github/workflows/check-unit.yml` |
 
 ## 自动化
 

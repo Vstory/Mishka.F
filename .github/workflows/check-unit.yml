@@ -1,0 +1,149 @@
+# ══════════════════════════════════════════════════════════════════════════════
+# 单测：把「不需要设备」的那一半验证交给 CI。
+#   上游自带的 build.yml 只做 assembleDebug / assembleRelease，从不执行测试 ⇒
+#   15 个 Go 测试（app/src/main/native/mishka_core）与 6 个 Kotlin 测试（app/src/test）
+#   一直靠人手跑。这里各给一个 job。
+#
+#   两个 job 刻意分开，依赖完全不同：
+#     · go     —— 只要 Go + mihomo 子模块，几分钟。**必须带 overlay**：被测代码依赖
+#                 overlay patch 注入的符号（executor.ApplyConfigForVPN、tunNew 的 fd 借用、
+#                 tunnel 的 NAT key 等），不叠加 overlay 连编译都过不去（见 overlay.py）。
+#     · kotlin —— 要 JDK + Android SDK。排除 buildMihomo：unit test 不消费 libmihomo.so，
+#                 不排除就得为几组 JVM 断言多付一次 NDK 交叉编译；Go 侧逻辑由上面那个 job 覆盖。
+#
+#   ⚠️ 这里覆盖不到、只能真机验证的部分（见 docs/vpn-only-design.md「验证」）：
+#      · //go:build android 的测试在 host 上被 GOOS 过滤，包括 sing_tun 的
+#        TestClosingTunLeavesBorrowedVPNDescriptorOpen（fd 借用语义）
+#      · TUN / DNS 数据面：必须由另一个应用经 Android 分配的 TUN 实跑 TCP/UDP/DNS
+#
+# ── action 引用（规则：工程域/脚本编写规则流程.md §CI 工作流）──
+#   uses 一律钉完整 40 位 SHA；版本与 build-ci-release.yml 保持一致，别各钉一版。
+# ══════════════════════════════════════════════════════════════════════════════
+name: Check · Unit
+run-name: "Check · Unit · ${{ github.ref_name }}"
+
+on:
+  push:
+    # 与 build-ci-release.yml 同理由：只写 paths 时标签推送也会触发，'**' 只匹配分支
+    branches: ['**']
+    paths:
+      - 'app/src/main/native/mishka_core/**'
+      - 'app/src/main/cpp/**'
+      - 'app/src/test/**'
+      - 'app/src/main/kotlin/**'
+      - 'build-logic/**'
+      - 'gradle/**'
+      - 'gradle.properties'
+      - '*.gradle.kts'
+      - 'mihomo'                          # 子模块指针：Go 测试跑在哪个 mihomo 版本上
+      - '.github/workflows/check-unit.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同分支新推送即取消旧跑：单测只关心最新树的结论，排队等旧的那次没有意义。
+concurrency:
+  group: check-unit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: go · mishka_core
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: app/src/main/native/mishka_core/go.mod
+          # replace 把 mihomo 指到子模块 ⇒ 依赖树一半在 mihomo/go.sum，
+          #   只喂 core 的 go.sum 就是每次 miss、全量重下
+          cache-dependency-path: |
+            app/src/main/native/mishka_core/go.sum
+            mihomo/go.sum
+
+      - name: Apply mihomo overlay
+        run: |
+          set -euo pipefail
+          # 输出目录不许落在 mihomo 检出内（overlay.py 自带这条断言）⇒ 放 runner 临时目录
+          python3 app/src/main/native/mishka_core/overlay.py "$RUNNER_TEMP/overlay"
+
+      - name: go test
+        working-directory: app/src/main/native/mishka_core
+        run: |
+          set -euo pipefail
+          # 不带 cmfa / with_gvisor：host 上走 system_dns_unsupported.go 与 sing_tun 的
+          #   非 android 分支，正是本地开发的那套组合。cgo 由 runner 自带 gcc 承担
+          #   （main 包 import "C"），不涉 NDK。
+          # -count=1 禁测试缓存：要的是「这棵树现在是什么结果」。
+          go test -count=1 -timeout=10m \
+            -overlay="$RUNNER_TEMP/overlay/overlay.json" ./...
+
+  kotlin:
+    name: kotlin · app/src/test
+    runs-on: ubuntu-26.04
+    env:
+      # 与 build-ci-release.yml 同版本口径
+      JAVA_VERSION: '21'
+      # compileSdk 37 + minorApiLevel 2 ⇒ 平台包名必须带 minor
+      ANDROID_PLATFORM: android-37.2
+      BUILD_TOOLS: 37.0.0
+      # checkout 内部 git init 的默认分支提示，压掉噪声
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: init.defaultBranch
+      GIT_CONFIG_VALUE_0: main
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # settings.gradle.kts 用 includeBuild 引 scripta，缺了配置阶段就失败
+          submodules: recursive
+
+      - name: Set up JDK
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
+
+      # runner 镜像里的 platform / build-tools 常与项目要求错位，显式装 + 断言（同出包流水线）
+      - name: Set up Android SDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKM="$(command -v sdkmanager || echo "$SDK/cmdline-tools/latest/bin/sdkmanager")"
+          echo "SDK=$SDK"
+          echo "sdkmanager=$SDKM"
+
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          for pkg in "platforms;${ANDROID_PLATFORM}" "build-tools;${BUILD_TOOLS}"; do
+            "$SDKM" "$pkg" >/dev/null 2>&1 || sudo "$SDKM" "$pkg" >/dev/null 2>&1 \
+              || echo "::warning::$pkg 安装返回非零"
+          done
+
+          test -f "$SDK/platforms/${ANDROID_PLATFORM}/android.jar" \
+            || { echo "::error::platforms/${ANDROID_PLATFORM} 未就位（AGP 侧 minorApiLevel 要的就是这个名字）"; exit 1; }
+          test -x "$SDK/build-tools/${BUILD_TOOLS}/aapt2" \
+            || { echo "::error::build-tools ${BUILD_TOOLS} 就位失败"; exit 1; }
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+      - name: Gradle cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Unit test
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          # -x buildMihomo：preBuild 依赖它（Go 交叉编译要 NDK + 十几分钟），而 unit test
+          #   根本不消费 libmihomo.so —— 排除后依赖链断开，CMake 任务同样不会被拉起。
+          #   排除必须生效而不是静默走空：任务名取自 app/build.gradle.kts 的
+          #   buildMihomo 聚合任务，改名会在这里直接报 "Task 'buildMihomo' not found"。
+          ./gradlew --no-daemon :app:testDebugUnitTest -x buildMihomo
