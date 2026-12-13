@@ -488,9 +488,11 @@ jobs:
               || { echo "::error::$NAME 的 native-code 不是单一 ${EXPECT_ABI}：${NC:-未读到}"; exit 1; }
             echo "  ✅ 单 ABI：${EXPECT_ABI}"
 
-            # ③ 核心 so 必须真在包里：libmihomo.so 是 Go 现编的 mihomo 运行时，缺了它应用照样装得上、
-            #    启动后代理不可用；另三个是同一条链上的桥（runner / jni / mishka）。
-            for so in libmihomo.so libmihomo_runner.so libmishka_jni.so libmishka.so; do
+            # ③ 核心 so 必须真在包里：libmihomo.so 是 Go 现编的 mihomo 运行时，libmishka_jni.so 是
+            #    承载 EmbeddedVpnNative 的 JNI 桥。缺了它们应用照样装得上、启动后代理不可用。
+            #    上游 521d8d8 把 mihomo 搬进 VPN 进程后删掉了 mihomo_runner 与 mishka 两个 target，
+            #    旧清单里的这两个 so 已不可能产出（会每次都误报「核心库没打进包」）。
+            for so in libmihomo.so libmishka_jni.so; do
               unzip -l "$APK" | grep -q "lib/${EXPECT_ABI}/${so}$" \
                 || { echo "::error::$NAME 缺 lib/${EXPECT_ABI}/${so}（核心库没打进包）"; exit 1; }
             done
