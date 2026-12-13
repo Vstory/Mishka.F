@@ -77,6 +77,37 @@ def build_edits(app_id: str, label: str) -> list[tuple[str, str, str, int | None
             + '"Mishka" to "https://github.com/YuKongA/Mishka",',
             1,
         ),
+        # ── CI 版本号 ──
+        # 上游源码里没有读 -PciVersionCode / -PciVersionSuffix 的代码（它不做 CI 出包），
+        # 这两个属性只能构建期注入，否则仓库就得长期背一段上游改动 → 每次合并都冲突。
+        (
+            "app/build.gradle.kts",
+            "val properties = Properties()",
+            "// CI 传 -PciVersionCode=<构建时间戳>：提交数当 versionCode 会在 squash 合并、切分支后倒退\n"
+            'val effectiveVersionCode = providers.gradleProperty("ciVersionCode").orNull'
+            "?.trim()?.toIntOrNull()\n"
+            "    ?: gitVersionCode\n"
+            "// CI 传 -PciVersionSuffix=ci-<变体>.<短号>：同一 versionCode 连续构建多次，靠 `+` 的构建元数据段区分\n"
+            'val ciVersionSuffix = providers.gradleProperty("ciVersionSuffix").orNull'
+            "?.trim()?.takeIf { it.isNotEmpty() }\n\n"
+            "val properties = Properties()",
+            1,
+        ),
+        # `+` 之后属 semver 构建元数据，不参与版本比较；后赋值覆盖而非改上面的字面量，
+        # 是因为 workflow 用 sed 从 ProjectConfig.kt 取 versionName 当产物名与 release 标题。
+        (
+            "app/build.gradle.kts",
+            "versionCode = gitVersionCode",
+            'ciVersionSuffix?.let { versionName = "${ProjectConfig.VERSION_NAME}+$it" }\n'
+            "        versionCode = effectiveVersionCode",
+            1,
+        ),
+        (
+            "app/build.gradle.kts",
+            '($gitVersionCode)"',
+            '($effectiveVersionCode)"',
+            1,
+        ),
     ]
 
 
