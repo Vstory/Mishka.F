@@ -1,0 +1,38 @@
+version: 2
+updates:
+  - package-ecosystem: "gomod"
+    directory: "/app/src/main/native/mishka_core"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      go-modules:
+        patterns:
+          - "*"
+    # mihomo is replaced by the local submodule; x/crypto and x/net follow the
+    # version mihomo pins. `ignore` only skips version updates, security updates
+    # still open PRs for them.
+    ignore:
+      - dependency-name: "github.com/metacubex/mihomo"
+      - dependency-name: "golang.org/x/crypto"
+      - dependency-name: "golang.org/x/net"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:00"
+      timezone: "Asia/Shanghai"
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
