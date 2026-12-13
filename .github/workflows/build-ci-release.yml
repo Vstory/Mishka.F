@@ -47,9 +47,16 @@ on:
         default: release
         required: true
 
-# 并发：**不设并发锁** —— 每次 push 都独立出包，任意分支、任意次数都同时构建（要的是
-#   「推了就有包」；排队等前一次跑完、或同分支新推取消旧跑，都会让人拿不到自己那次的产物）。
-# 每个 run 写自己那个 tag 的页面 ⇒ 无共享可变状态，交错无需协调。
+# 并发：**新推送取消同分支的旧构建**（2026-12-14 改）。
+#   原设计是「每次 push 都独立出包、任意次数同时构建」，代价是几个 20 分钟的构建并排跑、
+#   抢同一台机器的 CPU 与 Gradle/Go 缓存，谁都快不起来。现在只让最新那次跑完。
+#   group 带 ref：不同分支各跑各的，推分支不会顶掉 main 的构建。
+#   ⚠️ 取消只终止进程、**不负责收尾**：页面已建、资产没传完就被杀的 run 会在 releases 里
+#      留下空壳页 ⇒ 由后续 run 的第一个步骤「Sweep cancelled shells」清掉（判据见该步骤）。
+#   ⚠️ 这条规则生效之前已经启动的 run 没有 group，既不会被新 run 取消、也不会互相取消。
+concurrency:
+  group: build-ci-release-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write   # 发布 Release 需要写权限
@@ -111,6 +118,47 @@ jobs:
           fetch-depth: 0
           # mihomo（Go 核心源码）+ scripta（settings.gradle.kts 的 includeBuild）缺一即编不出来
           submodules: recursive
+
+      # concurrency 杀掉的 run 来不及收尾：页面已建、资产还没传完就被 SIGTERM ⇒ releases 列表里
+      #   留下点开装不上的空壳页。由下一个 run 在**最前面**顺手清掉（放这里而不是构建之后：
+      #   判据要看「该 commit 上的构建结论」，越早清越不容易让人点进空页）。
+      #   两条判据缺一不可：
+      #     ① 该 commit 的构建 run 里既没有 success、也没有还在跑的 —— 这次构建确实没跑完
+      #     ② 页面资产里一个 apk 都没有 —— 空壳；只要传上了包就说明产物可用，留着
+      #   ⚠️ tag 必须匹配构建 tag 的正则：仓库里还有别的 prerelease 页（历史图床等），
+      #      只按 prerelease 筛会连它们的 tag 一起删掉。
+      #   ⚠️ 只扫最近 20 个页面 —— 残壳只可能出自最近几次推送，全量翻页就是几十次 API 调用。
+      - name: Sweep cancelled shells
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # 版本号可能带预发布后缀（v1.0.1-beta-r…），后缀组可选；末尾的短号是本流水线独有
+          TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?-r[0-9]{6}\.[0-9]{4}\.[0-9a-f]{8}$'
+          gh api "repos/${REPO}/releases?per_page=20" \
+            --jq '.[] | select(.prerelease) | "\(.tag_name)\t\(.target_commitish)"' \
+          | while IFS=$'\t' read -r tag sha; do
+              [[ "$tag" =~ $TAG_RE ]] || continue
+              # conclusion 为 null ⇒ 还在跑（被取消的 run 也会先转 pending 再转 cancelled）
+              # 查询失败只告警、不阻断构建：这一步是卫生工作，构建才是主业
+              runs="$(gh api \
+                "repos/${REPO}/actions/workflows/build-ci-release.yml/runs?head_sha=${sha}&per_page=100" \
+                --jq '[.workflow_runs[] | .conclusion // "pending"] | join(",")')" \
+                || { echo "::warning::查询 ${sha} 的构建记录失败，跳过 ${tag}"; continue; }
+              [ -n "$runs" ] || continue
+              case ",${runs}," in
+                *,success,*) continue ;;   # 成功过 ⇒ 页面上是有效产物
+                *,pending,*) continue ;;   # 还在跑 ⇒ 别动，等它自己收尾
+              esac
+              apks="$(gh api "repos/${REPO}/releases/tags/${tag}" \
+                        --jq '[.assets[] | select(.name | endswith(".apk"))] | length')" \
+                || { echo "::warning::读取 ${tag} 的资产列表失败，跳过"; continue; }
+              [ "$apks" -eq 0 ] || continue
+              echo "清理被取消构建留下的空壳页：${tag}（构建结论：${runs}）"
+              gh release delete "$tag" --cleanup-tag --yes \
+                || { echo "::warning::清理 ${tag} 失败（需要 contents: write）"; }
+            done
 
       # CI 出包只改身份四件套：包名 / 显示名 / Gradle 产物名前缀 / 关于页的 fork 条目（外加包名
       #   连带的开机自启组件名）。端口、TUN 设备名、iptables chain / fwmark / route table、进程
@@ -573,8 +621,3 @@ jobs:
           name: ${{ env.FORK_LABEL }}-${{ steps.target.outputs.variant_tag }}-${{ steps.info.outputs.ts }}-${{ steps.info.outputs.short }}-${{ github.run_number }}
           path: dist/*.apk
           if-no-files-found: error
-
-      # 正文重建 + 清理，**共用同一份 API 快照** ⇒「表格里列出的组」与「实际保留的组」必然一致。
-      # 正文为什么**全量重建**而不是在旧正文上追加：重建的输入是页面上真实存在的 asset 列表
-      #   （权威、各 run 共享），并发交错下任何一次运行的产出都是「当时可见的完整状态」，最终
-      #   收敛；追加式则会在「两个 run 同时读到同一份旧正文」时各写各的、丢掉对方那一行。
