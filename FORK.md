@@ -13,7 +13,6 @@
 | 包名 `top.yukonga.mishka.fork`、显示名 `Mishka.F`、关于页 fork 条目、开机自启组件名 | `scripts/ci-fork-identity.py` |
 | CI 版本号（`-PciVersionCode` 时间戳、`-PciVersionSuffix` 变体后缀） | 同上，构建期注入 `app/build.gradle.kts` |
 | 出包流水线与产物门禁 | `.github/workflows/build-ci-release.yml` |
-| 上游锚点每日巡检 | `.github/workflows/check-anchors.yml` |
 | 单测（Go 核心 + app JVM）与 Compose 编译报告 | `.github/workflows/check-unit.yml` |
 
 ## 自动化
