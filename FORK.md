@@ -14,8 +14,7 @@
 | CI 版本号（`-PciVersionCode` 时间戳、`-PciVersionSuffix` 变体后缀） | 同上，构建期注入 `app/build.gradle.kts` |
 | 出包流水线与产物门禁 | `.github/workflows/build-ci-release.yml` |
 | 上游锚点每日巡检 | `.github/workflows/check-anchors.yml` |
-| Compose 编译报告 | `.github/workflows/compose-report.yml` |
-| 单测（Go 核心 + app JVM） | `.github/workflows/check-unit.yml` |
+| 单测（Go 核心 + app JVM）与 Compose 编译报告 | `.github/workflows/check-unit.yml` |
 
 ## 自动化
 

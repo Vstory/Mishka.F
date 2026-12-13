@@ -11,6 +11,15 @@
 #     · kotlin —— 要 JDK + Android SDK。排除 buildMihomo：unit test 不消费 libmihomo.so，
 #                 不排除就得为几组 JVM 断言多付一次 NDK 交叉编译；Go 侧逻辑由上面那个 job 覆盖。
 #
+#   kotlin job 兼任 **Compose 编译报告**（原 compose-report.yml 并入，2026-12-14）：
+#   上游 AGENTS.md 要求新增 composable 后确认「restartable 全部 skippable、0 unstable 参数」，
+#   报告只在任务真正执行时才写，跑构建的地方只有 CI。它与单测共用同一套环境（JDK / SDK /
+#   Gradle cache）与同一个 compileDebugKotlin ⇒ 并进一个 job 省掉一次环境准备与一次全量编译。
+#   ⚠️ 步骤顺序有硬约束：报告那步的 --rerun-tasks 无视 up-to-date 与 build cache，必须排在
+#      testDebugUnitTest **之前**（后者复用它的编译产物）；反过来测试跑完还得再全量重编一遍。
+#   ⚠️ 仍与 build-ci-release.yml 分开：出包那条只要包能装上，这条要的是报告与测试结论，
+#      混在一起会让「报告没生成」看起来像「APK 构建失败」。
+#
 #   ⚠️ 这里覆盖不到、只能真机验证的部分（见 docs/vpn-only-design.md「验证」）：
 #      · //go:build android 的测试在 host 上被 GOOS 过滤，包括 sing_tun 的
 #        TestClosingTunLeavesBorrowedVPNDescriptorOpen（fd 借用语义）
@@ -27,15 +36,15 @@ on:
     # 与 build-ci-release.yml 同理由：只写 paths 时标签推送也会触发，'**' 只匹配分支
     branches: ['**']
     paths:
-      - 'app/src/main/native/mishka_core/**'
-      - 'app/src/main/cpp/**'
+      # 报告与单测都只关心 app 的源码与构建脚本：纯文档改动不再白跑一次 Gradle
+      - 'app/src/main/**'
       - 'app/src/test/**'
-      - 'app/src/main/kotlin/**'
       - 'build-logic/**'
       - 'gradle/**'
       - 'gradle.properties'
-      - '*.gradle.kts'
+      - '**/*.gradle.kts'                 # 含 app/build.gradle.kts：报告要往它末尾追加配置
       - 'mihomo'                          # 子模块指针：Go 测试跑在哪个 mihomo 版本上
+      - 'scripts/compose-report-summary.py'
       - '.github/workflows/check-unit.yml'
   workflow_dispatch:
 
@@ -84,7 +93,7 @@ jobs:
             -overlay="$RUNNER_TEMP/overlay/overlay.json" ./...
 
   kotlin:
-    name: kotlin · app/src/test
+    name: android · unit + compose report
     runs-on: ubuntu-26.04
     env:
       # 与 build-ci-release.yml 同版本口径
@@ -138,12 +147,40 @@ jobs:
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', 'gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: gradle-${{ runner.os }}-
 
-      - name: Unit test
+      # 报告注入只改 runner 工作区，仓库源码不留该配置（同上游 AGENTS.md 的「验完删掉」）。
+      # 用 printf 而非 heredoc：`run: |` 的块内容必须统一缩进，heredoc 结束符顶不了格。
+      - name: Inject compose report destination
         run: |
           set -euo pipefail
           chmod +x gradlew
+          printf '\ncomposeCompiler {\n    reportsDestination.set(layout.buildDirectory.dir("compose_reports"))\n}\n' >> app/build.gradle.kts
+          tail -5 app/build.gradle.kts
+
+      # --rerun-tasks：报告只在任务真正执行时才写，命中缓存就是空的 ⇒ 这一步只能放在
+      #   testDebugUnitTest **之前**，后者复用它的编译产物；顺序反了就是白跑一次全量编译。
+      # -x buildMihomo：只要 Kotlin 编译产物，跳过 Go 核心（分钟级）。
+      - name: Generate compose report
+        run: ./gradlew --no-daemon :app:compileDebugKotlin -x buildMihomo --rerun-tasks
+
+      - name: Summarize compose report
+        run: python3 scripts/compose-report-summary.py
+
+      # artifact 名带 run_number：upload-artifact 拒绝同名 artifact（不覆盖）。
+      # 排在测试之前：测试挂了也先把报告留下 —— 报告是这条流水线的另一半目的。
+      - name: Upload compose report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compose-reports-r${{ github.run_number }}
+          path: app/build/compose_reports/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Unit test
+        run: |
+          set -euo pipefail
+          # 复用上一步的编译产物（同一份 app/build.gradle.kts，up-to-date 命中）。
           # -x buildMihomo：preBuild 依赖它（Go 交叉编译要 NDK + 十几分钟），而 unit test
           #   根本不消费 libmihomo.so —— 排除后依赖链断开，CMake 任务同样不会被拉起。
-          #   排除必须生效而不是静默走空：任务名取自 app/build.gradle.kts 的
-          #   buildMihomo 聚合任务，改名会在这里直接报 "Task 'buildMihomo' not found"。
+          #   排除必须生效而不是静默走空：任务名取自 app/build.gradle.kts 的 buildMihomo
+          #   聚合任务，改名会在这里直接报 "Task 'buildMihomo' not found"。
           ./gradlew --no-daemon :app:testDebugUnitTest -x buildMihomo
