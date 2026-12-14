@@ -210,7 +210,7 @@ jobs:
       #   go.sum 不在仓库根，缓存键默认会去找根目录的 go.sum ⇒ 不指到实际编译的模块上就是每次
       #   miss、全量重下 mihomo 的依赖树（Go 与 NDK 工具链的版本由 go.mod / AGP 决定，不额外钉）。
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: app/src/main/native/mishka_core/go.mod
           cache-dependency-path: app/src/main/native/mishka_core/go.sum

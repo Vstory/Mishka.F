@@ -33,7 +33,7 @@ jobs:
           distribution: zulu
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: app/src/main/native/mishka_core/go.mod
           cache-dependency-path: app/src/main/native/mishka_core/go.sum
